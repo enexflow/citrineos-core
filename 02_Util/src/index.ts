@@ -40,6 +40,10 @@ export {
   validatePEMEncodedCSR,
 } from './util/validator.js';
 export { IdGenerator } from './util/idGenerator.js';
-export { isValidPassword, generatePassword } from './security/authentication.js';
+export {
+  isValidPassword,
+  generatePassword,
+  generateOcpp16AuthorizationKey,
+} from './security/authentication.js';
 
 export { SignedMeterValuesUtil } from './security/SignedMeterValuesUtil.js';
