@@ -32,6 +32,7 @@ export const ChargingStationSchema = BaseSchema.extend({
   parkingRestrictions: z.array(ChargingStationParkingRestrictionSchema).nullable().optional(),
   capabilities: z.array(ChargingStationCapabilitySchema).nullable().optional(),
   use16StatusNotification0: z.boolean().default(true).nullable().optional(),
+  disableOCPI: z.boolean().default(false).nullable().optional(),
   locationId: z.number().int().nullable().optional(),
   networkProfiles: z.any().optional(),
   evses: z.array(EvseSchema).nullable().optional(),

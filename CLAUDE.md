@@ -22,6 +22,7 @@
   - Mapper 1.6 (`01_Data/.../mapper/1.6/AuthorizationMapper.ts`) : `NotAtThisLocation` -> `Invalid` (upstream lève une exception).
 - **Basic Auth OCPP 1.6 (TECH-2759)** : serveur websocket `ocpp1.6` en **Security Profile 1** sur le port **8093** (`allowUnknownChargingStations: false`) dans `Server/src/config/envs/local.ts` et `docker.ts`. Le 8092 SP0 reste là pour la transition (l'ingress aws-infra `/ocpp16` choisit le port). Le filtre Basic Auth est commun à 1.6 et 2.0.1 : il lit le hash `SecurityCtrlr.BasicAuthPassword`, quelle que soit la version.
   - `POST /data/configuration/password` (`03_Modules/Configuration/src/module/DataApi.ts`) : pour une station `ocpp1.6`, le push passe par `ChangeConfiguration` `AuthorizationKey` (Accepted ou RebootRequired, sinon aucun hash n'est stocké) au lieu d'un `SetVariables` 2.0.1. Sans mot de passe fourni, il génère 40 caractères hex (`generateOcpp16AuthorizationKey`). La sémantique inversée de `setOnCharger` (TECH-2622) n'a pas changé.
+- **OCPI désactivé par borne (TECH-2841)** : colonne `ChargingStations.disableOCPI` (migration, model, DTO, select Hasura rôle `user`), écrite par la plateforme sizopt (admin secret). `UnknownTokenOcpiAuthorizer` renvoie `Unknown` sans appeler l'eMSP quand la borne ou sa location l'a activé. Les tokens roaming connus (Authorizations avec `tenantPartnerId`) ne sont PAS couverts (ticket de suivi).
 
 ## Cross-repo
 

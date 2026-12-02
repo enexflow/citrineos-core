@@ -98,6 +98,7 @@ select_permissions:
         - meterType
         - protocol
         - locationId
+        - disableOCPI
         - tenantId
         - createdAt
         - updatedAt

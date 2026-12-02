@@ -63,6 +63,12 @@ export class UnknownTokenOcpiAuthorizer {
       context.tenantId,
       context.stationId,
     );
+    if (chargingStation?.disableOCPI) {
+      this._logger.debug(
+        `OCPI disabled on station ${context.stationId}, skipping partner authorization`,
+      );
+      return AuthorizationStatusEnum.Unknown;
+    }
     const location = chargingStation?.locationId
       ? await this._locationRepository.readByKey(context.tenantId, chargingStation.locationId)
       : undefined;

@@ -66,6 +66,33 @@ describe('UnknownTokenOcpiAuthorizer', () => {
     expect(fetchMock).not.toHaveBeenCalled();
   });
 
+  it('skips partners when OCPI is disabled on the station', async () => {
+    locationRepository.readChargingStationByStationId.mockResolvedValue({
+      id: 'cp001',
+      locationId: 42,
+      disableOCPI: true,
+    });
+
+    const status = await authorizer.authorize('TOKEN1', IdTokenEnum.ISO14443, context);
+
+    expect(status).toBe(AuthorizationStatusEnum.Unknown);
+    expect(locationRepository.readByKey).not.toHaveBeenCalled();
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it('skips partners when OCPI is disabled on a station without a location', async () => {
+    locationRepository.readChargingStationByStationId.mockResolvedValue({
+      id: 'cp001',
+      locationId: null,
+      disableOCPI: true,
+    });
+
+    const status = await authorizer.authorize('TOKEN1', IdTokenEnum.ISO14443, context);
+
+    expect(status).toBe(AuthorizationStatusEnum.Unknown);
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
   it('asks the OCPI module for the tenant without pinning a partner', async () => {
     const status = await authorizer.authorize('TOKEN1', IdTokenEnum.ISO14443, context);
 
