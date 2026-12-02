@@ -4,8 +4,10 @@
 import {
   AuthorizationStatusEnum,
   type AuthorizationStatusEnumType,
+  type EvseDto,
   type IdTokenEnumType,
   type IMessageContext,
+  OcpiEvseStatusEnum,
   type SystemConfig,
 } from '@citrineos/base';
 import type { ILocationRepository, ITenantPartnerRepository } from '@citrineos/data';
@@ -18,6 +20,25 @@ import type {
 } from './RealTimeAuthorizer.js';
 
 const REAL_TIME_AUTH_REQUEST_TIMEOUT_MS = 15_000;
+
+// Same rule as citrineos-ocpi: a removed, REMOVED or PLANNED EVSE is not live for roaming.
+const UNPUBLISHED_OCPI_STATUSES: ReadonlySet<string> = new Set([
+  OcpiEvseStatusEnum.REMOVED,
+  OcpiEvseStatusEnum.PLANNED,
+]);
+
+// Authorize carries no EVSE, so a station is refused only when none of its EVSEs is published.
+function hasNoPublishedEvse(evses: EvseDto[] | null | undefined): boolean {
+  return (
+    !!evses &&
+    evses.length > 0 &&
+    evses.every(
+      (evse) =>
+        evse.removed === true ||
+        (!!evse.ocpiStatus && UNPUBLISHED_OCPI_STATUSES.has(evse.ocpiStatus)),
+    )
+  );
+}
 
 /**
  * Delegates real-time authorization of unknown tokens to the OCPI module's
@@ -63,9 +84,9 @@ export class UnknownTokenOcpiAuthorizer {
       context.tenantId,
       context.stationId,
     );
-    if (chargingStation?.disableOCPI) {
+    if (hasNoPublishedEvse(chargingStation?.evses)) {
       this._logger.debug(
-        `OCPI disabled on station ${context.stationId}, skipping partner authorization`,
+        `No EVSE of station ${context.stationId} is published over OCPI, skipping partner authorization`,
       );
       return AuthorizationStatusEnum.Unknown;
     }

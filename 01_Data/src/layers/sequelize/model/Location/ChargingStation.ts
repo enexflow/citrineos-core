@@ -112,12 +112,6 @@ export class ChargingStation extends Model implements ChargingStationDto {
   })
   declare use16StatusNotification0: boolean;
 
-  @Column({
-    type: DataType.BOOLEAN,
-    defaultValue: false,
-  })
-  declare disableOCPI?: boolean | null;
-
   @ForeignKey(() => Location)
   @Column(DataType.INTEGER)
   declare locationId?: number | null;
