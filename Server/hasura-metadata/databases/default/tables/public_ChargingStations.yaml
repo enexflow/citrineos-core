@@ -80,8 +80,9 @@ select_permissions:
       columns:
         - id
         - locationId
+        - capabilities
       filter: {}
-    comment: Read-only role for the Patterm timeseries_api roaming proxy (TECH-1807); SELECT only, cross-tenant (proxy filters by partner in-query).
+    comment: Read-only role for the Patterm timeseries_api roaming proxy (TECH-1807); SELECT only, cross-tenant (proxy filters by partner in-query). capabilities feed the roaming readiness check (TECH-2837).
   - role: user
     permission:
       columns:
