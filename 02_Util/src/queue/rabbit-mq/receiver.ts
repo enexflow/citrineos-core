@@ -65,8 +65,14 @@ export class RabbitMqReceiver extends AbstractMessageHandler {
   private _connectPromise?: Promise<amqplib.Channel>;
   /** Identifiers whose queues we are deleting ourselves; their consumer cancels are expected. */
   private _unsubscribing = new Set<string>();
-  /** Consumer tags per identifier, so {@link release} can stop them without deleting the shared queue. */
-  private _consumerTags = new Map<string, { channel: amqplib.Channel; consumerTag: string }[]>();
+  /**
+   * One consumer per identifier and channel: a repeated subscribe (same-instance reconnection,
+   * request + response bindings) only adds bindings to the queue, never a second consumer.
+   */
+  private _consumers = new WeakMap<
+    amqplib.Channel,
+    Map<string, Promise<amqplib.Replies.Consume>>
+  >();
 
   constructor(
     config: SystemConfig,
@@ -258,7 +264,7 @@ export class RabbitMqReceiver extends AbstractMessageHandler {
               `Queue ${identifier} deleted with ${messageCount?.messageCount} messages remaining.`,
             );
           }
-          this._consumerTags.delete(identifier);
+          this._consumers.get(channel)?.delete(identifier);
           await this._forgetSubscription(identifier);
           return true;
         } else {
@@ -272,20 +278,22 @@ export class RabbitMqReceiver extends AbstractMessageHandler {
   }
 
   async release(identifier: string): Promise<boolean> {
-    const consumers = this._consumerTags.get(identifier) ?? [];
-    this._consumerTags.delete(identifier);
+    // Consumers of a replaced channel died with it: only the current channel's one is live.
+    const channel = this._channel;
+    const consumer = channel ? this._consumers.get(channel)?.get(identifier) : undefined;
+    if (channel) {
+      this._consumers.get(channel)?.delete(identifier);
+    }
     this._unsubscribing.add(identifier);
     try {
-      for (const { channel, consumerTag } of consumers) {
-        // Consumers of a replaced channel died with it.
-        if (channel === this._channel) {
-          await channel.cancel(consumerTag);
-        }
+      const reply = await consumer?.catch(() => undefined);
+      if (channel && reply) {
+        await channel.cancel(reply.consumerTag);
       }
       // Without its metadata, a reconnect will not re-subscribe this instance to the queue.
       await this._forgetSubscription(identifier);
-      this._logger.info(`Released ${consumers.length} consumer(s) for ${identifier}.`);
-      return consumers.length > 0;
+      this._logger.info(`Released ${reply ? 1 : 0} consumer(s) for ${identifier}.`);
+      return reply !== undefined;
     } finally {
       this._unsubscribing.delete(identifier);
     }
@@ -737,21 +745,31 @@ export class RabbitMqReceiver extends AbstractMessageHandler {
    * Starts a consumer on `queueName`, routing broker-side consumer cancellations
    * (null message) to {@link _onConsumerCancelled}.
    */
-  private async _consume(
+  private _consume(
     channel: amqplib.Channel,
     queueName: string,
     identifier: string,
   ): Promise<amqplib.Replies.Consume> {
-    const reply = await channel.consume(queueName, (msg) => {
+    const consumers = this._consumers.get(channel) ?? new Map();
+    this._consumers.set(channel, consumers);
+    const existing = consumers.get(identifier);
+    if (existing) {
+      return existing;
+    }
+    // Registered before the await, so concurrent subscribes of the same identifier share it.
+    const reply = channel.consume(queueName, (msg) => {
       if (msg === null) {
         this._onConsumerCancelled(identifier, channel);
         return;
       }
       void this._onMessage(msg, channel);
     });
-    const live = (this._consumerTags.get(identifier) ?? []).filter((c) => c.channel === channel);
-    live.push({ channel, consumerTag: reply.consumerTag });
-    this._consumerTags.set(identifier, live);
+    consumers.set(identifier, reply);
+    reply.catch(() => {
+      if (consumers.get(identifier) === reply) {
+        consumers.delete(identifier);
+      }
+    });
     return reply;
   }
 
@@ -797,6 +815,8 @@ export class RabbitMqReceiver extends AbstractMessageHandler {
     if (this._unsubscribing.has(identifier)) {
       return;
     }
+    // The broker killed that consumer: forget it so the restore below starts a new one.
+    this._consumers.get(channel)?.delete(identifier);
     if (channel !== this._channel) {
       // Stale channel: the reconnect that replaced it already re-subscribed everything.
       return;

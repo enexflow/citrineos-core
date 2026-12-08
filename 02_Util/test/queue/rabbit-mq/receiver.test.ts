@@ -171,15 +171,34 @@ describe('RabbitMqReceiver reconnection', () => {
     });
   });
 
+  it('binds a repeated subscribe of the same identifier without starting a second consumer', async () => {
+    const channel = channels[0];
+    await receiver.subscribe('cp001', undefined, { state: '2' });
+
+    expect(channel.bindQueue).toHaveBeenCalledTimes(2);
+    expect(channel.consume).toHaveBeenCalledTimes(1);
+  });
+
+  it('starts a single consumer for concurrent subscribes of a new identifier', async () => {
+    const channel = channels[0];
+    await Promise.all([
+      receiver.subscribe('cp002', undefined, { state: '1' }),
+      receiver.subscribe('cp002', undefined, { state: '2' }),
+    ]);
+
+    // cp001 from beforeEach, then a single one for cp002.
+    expect(channel.consume).toHaveBeenCalledTimes(2);
+  });
+
   describe('release (station now held by another instance)', () => {
-    it('cancels this instance consumers without unbinding or deleting the shared queue', async () => {
+    it('cancels this instance consumer without unbinding or deleting the shared queue', async () => {
       const channel = channels[0];
       await receiver.subscribe('cp001');
 
       expect(await receiver.release('cp001')).toBe(true);
 
+      expect(channel.cancel).toHaveBeenCalledTimes(1);
       expect(channel.cancel).toHaveBeenCalledWith('ctag-1');
-      expect(channel.cancel).toHaveBeenCalledWith('ctag-2');
       expect(channel.unbindQueue).not.toHaveBeenCalled();
       expect(channel.deleteQueue).not.toHaveBeenCalled();
     });

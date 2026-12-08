@@ -32,6 +32,7 @@ import type { IUpgradeError } from './authenticator/errors/IUpgradeError.js';
 
 interface ConnectionState {
   connectionId: string;
+  serverId: string;
   // Reset at each ping, set back by a pong or any message: still false at the next ping = dead peer.
   isAlive: boolean;
   pingTimer?: NodeJS.Timeout;
@@ -413,7 +414,11 @@ export class WebsocketNetworkConnection implements INetworkConnection {
       const connectionId = randomUUID();
       const previousWs = this._identifierConnections.get(identifier);
       this._identifierConnections.set(identifier, ws);
-      this._connectionStates.set(ws, { connectionId, isAlive: true });
+      this._connectionStates.set(ws, {
+        connectionId,
+        serverId: websocketServerConfig.id,
+        isAlive: true,
+      });
       try {
         // Get IP address of client
         const ip =
@@ -460,9 +465,45 @@ export class WebsocketNetworkConnection implements INetworkConnection {
         }
       } catch (error) {
         this._logger.fatal('Failed to subscribe to message broker for ', identifier);
+        await this._rollbackFailedConnection(identifier, ws, previousWs, pingInterval).catch(
+          (rollbackError) =>
+            this._logger.error('Failed to roll back connection for', identifier, rollbackError),
+        );
         ws.close(1011, 'Failed to subscribe to message broker for ' + identifier);
       }
     }
+  }
+
+  /**
+   * Undoes a connection whose registration failed, so the station is left as if it never came:
+   * the previous websocket, if still open, gets the station back; otherwise it is unregistered.
+   */
+  private async _rollbackFailedConnection(
+    identifier: string,
+    ws: WebSocket,
+    previousWs: WebSocket | undefined,
+    pingInterval: number,
+  ): Promise<void> {
+    if (this._identifierConnections.get(identifier) !== ws) {
+      return;
+    }
+    const previousState = previousWs ? this._connectionStates.get(previousWs) : undefined;
+    if (previousWs && previousState && previousWs.readyState === WebSocket.OPEN) {
+      this._identifierConnections.set(identifier, previousWs);
+      const previousConnection: IWebsocketConnection = {
+        id: previousState.serverId,
+        protocol: previousWs.protocol,
+        connectionId: previousState.connectionId,
+      };
+      await this._cache.set(
+        identifier,
+        JSON.stringify(previousConnection),
+        CacheNamespace.Connections,
+        pingInterval * WebsocketNetworkConnection.CONNECTION_TTL_PING_INTERVAL_MULTIPLIER,
+      );
+      return;
+    }
+    await this._onWebsocketClosed(identifier, ws);
   }
 
   /**
