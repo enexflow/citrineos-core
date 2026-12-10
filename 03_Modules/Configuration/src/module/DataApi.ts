@@ -18,6 +18,8 @@ import {
   BootConfigSchema,
   HttpMethod,
   Namespace,
+  OCPP1_6,
+  OCPP1_6_CallAction,
   OCPP1_6_Namespace,
   OCPP2_0_1,
   OCPP2_0_1_CallAction,
@@ -45,7 +47,7 @@ import {
   VariableAttribute,
 } from '@citrineos/data';
 import { Op } from 'sequelize';
-import { generatePassword, isValidPassword } from '@citrineos/util';
+import { generateOcpp16AuthorizationKey, generatePassword, isValidPassword } from '@citrineos/util';
 import { v4 as uuidv4 } from 'uuid';
 
 /**
@@ -129,16 +131,29 @@ export class ConfigurationDataApi
     if (request.body.password && !isValidPassword(request.body.password)) {
       return { success: false, payload: 'Invalid password' };
     }
-    const password = request.body.password || generatePassword();
+    // setOnCharger is inverted (TECH-2622): false pushes to the station, so only then the protocol matters.
+    const isOcpp16 =
+      !request.body.setOnCharger && (await this.isOcpp16Station(tenantId, stationId));
+    const password =
+      request.body.password || (isOcpp16 ? generateOcpp16AuthorizationKey() : generatePassword());
 
     if (!request.body.setOnCharger) {
       try {
-        await this.updatePasswordOnStation(
-          password,
-          stationId,
-          tenantId,
-          request.query.callbackUrl,
-        );
+        if (isOcpp16) {
+          await this.updateAuthorizationKeyOnStation(
+            password,
+            stationId,
+            tenantId,
+            request.query.callbackUrl,
+          );
+        } else {
+          await this.updatePasswordOnStation(
+            password,
+            stationId,
+            tenantId,
+            request.query.callbackUrl,
+          );
+        }
       } catch (error) {
         this._logger.warn(`Failed updating password on ${stationId} station`, error);
         return {
@@ -250,6 +265,55 @@ export class ConfigurationDataApi
     );
     if (!passwordUpdated) {
       throw new Error(`Failure updating password on ${stationId} station`);
+    }
+  }
+
+  private async isOcpp16Station(tenantId: number, stationId: string): Promise<boolean> {
+    const station = await this._module.locationRepository.readChargingStationByStationId(
+      tenantId,
+      stationId,
+    );
+    return station?.protocol === OCPPVersion.OCPP1_6;
+  }
+
+  // OCPP 1.6 Security Whitepaper: the Basic Auth password of a 1.6 station is its AuthorizationKey.
+  private async updateAuthorizationKeyOnStation(
+    password: string,
+    stationId: string,
+    tenantId: number,
+    callbackUrl?: string,
+  ): Promise<void> {
+    const correlationId = uuidv4();
+    const cacheCallbackPromise: Promise<string | null> = this._module.cache.onChange(
+      correlationId,
+      this._module.config.maxCachingSeconds,
+      stationId,
+    );
+
+    const messageConfirmation = await this._module.sendCall(
+      stationId,
+      tenantId,
+      OCPPVersion.OCPP1_6,
+      OCPP1_6_CallAction.ChangeConfiguration,
+      { key: 'AuthorizationKey', value: password } as OCPP1_6.ChangeConfigurationRequest,
+      callbackUrl,
+      correlationId,
+    );
+    if (!messageConfirmation.success) {
+      throw new Error(`Failed sending request to ${stationId} station for updating password`);
+    }
+
+    const responseJsonString = await cacheCallbackPromise;
+    if (!responseJsonString) {
+      throw new Error(`${stationId} station did not respond in time for updating password`);
+    }
+
+    const { status }: OCPP1_6.ChangeConfigurationResponse = JSON.parse(responseJsonString);
+    if (
+      status !== OCPP1_6.ChangeConfigurationResponseStatus.Accepted &&
+      status !== OCPP1_6.ChangeConfigurationResponseStatus.RebootRequired
+    ) {
+      throw new Error(`Failure updating password on ${stationId} station: ${status}`);
     }
   }
 

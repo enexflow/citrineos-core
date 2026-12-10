@@ -3,7 +3,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
 export { UnknownStationFilter } from './networkconnection/authenticator/UnknownStationFilter.js';
-export { ConnectedStationFilter } from './networkconnection/authenticator/ConnectedStationFilter.js';
 export { NetworkProfileFilter } from './networkconnection/authenticator/NetworkProfileFilter.js';
 export { BasicAuthenticationFilter } from './networkconnection/authenticator/BasicAuthenticationFilter.js';
 
@@ -40,6 +39,10 @@ export {
   validatePEMEncodedCSR,
 } from './util/validator.js';
 export { IdGenerator } from './util/idGenerator.js';
-export { isValidPassword, generatePassword } from './security/authentication.js';
+export {
+  isValidPassword,
+  generatePassword,
+  generateOcpp16AuthorizationKey,
+} from './security/authentication.js';
 
 export { SignedMeterValuesUtil } from './security/SignedMeterValuesUtil.js';
