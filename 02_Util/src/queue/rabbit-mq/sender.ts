@@ -10,11 +10,23 @@ import type {
   OcppResponse,
   SystemConfig,
 } from '@citrineos/base';
-import { AbstractMessageSender, CircuitBreaker, MessageState, OcppError } from '@citrineos/base';
+import {
+  AbstractMessageSender,
+  CircuitBreaker,
+  MessageOrigin,
+  MessageState,
+  OcppError,
+} from '@citrineos/base';
 import * as amqplib from 'amqplib';
 import { instanceToPlain } from 'class-transformer';
+import { randomUUID } from 'crypto';
 import type { ILogObj } from 'tslog';
 import { Logger } from 'tslog';
+
+type ReturnedMessage = {
+  fields: { replyCode: number; replyText: string };
+  properties: { messageId?: string };
+};
 
 /**
  * Implementation of a {@link IMessageSender} using RabbitMQ as the underlying transport.
@@ -25,16 +37,23 @@ export class RabbitMqSender extends AbstractMessageSender implements IMessageSen
    */
   private static readonly QUEUE_PREFIX = 'amqp_queue_';
   private static readonly RECONNECT_DELAY = 5000;
+  // The sender has no heartbeat, so a half-open TCP connection can leave the broker ack pending forever.
+  private static readonly CONFIRM_TIMEOUT_MS = 5000;
 
   /**
    * Fields
    */
   protected _connection?: amqplib.Connection;
-  protected _channel?: amqplib.Channel;
+  protected _channel?: amqplib.ConfirmChannel;
   private _abortReconnectController?: AbortController;
   private _circuitBreaker: CircuitBreaker;
   private _reconnectInterval?: NodeJS.Timeout;
-  private _connectPromise?: Promise<amqplib.Channel>;
+  private _connectPromise?: Promise<amqplib.ConfirmChannel>;
+  // messageId of in-flight mandatory publications -> basic.return info, set when the broker returns it.
+  private readonly _pendingMandatory = new Map<
+    string,
+    { replyCode: number; replyText: string } | null
+  >();
 
   /**
    * Constructor for the class.
@@ -89,6 +108,7 @@ export class RabbitMqSender extends AbstractMessageSender implements IMessageSen
 
   /**
    * Sends a message and returns a promise that resolves to a message confirmation.
+   * On the mandatory path (CSMS requests), `success` means routed to a queue and confirmed by the broker, not yet written to the socket or accepted by the station.
    *
    * @param {IMessage<OcppRequest | OcppResponse | OcppError>} message - The message to be sent.
    * @param {OcppRequest | OcppResponse | OcppError} [payload] - The payload to be included in the message.
@@ -128,24 +148,105 @@ export class RabbitMqSender extends AbstractMessageSender implements IMessageSen
 
     this._logger.debug(`Publishing to ${exchange}:`, message);
 
-    const success = channel.publish(
-      exchange || '',
-      '',
-      Buffer.from(JSON.stringify(instanceToPlain(message)), 'utf-8'),
-      {
-        contentEncoding: 'utf-8',
-        contentType: 'application/json',
-        headers: {
-          origin: message.origin.toString(),
-          eventGroup: message.eventGroup.toString(),
-          action: message.action.toString(),
-          state: message.state.toString(),
-          ...message.context,
-          tenantId: message.context.tenantId.toString(),
-        },
+    const content = Buffer.from(JSON.stringify(instanceToPlain(message)), 'utf-8');
+    const options: amqplib.Options.Publish = {
+      contentEncoding: 'utf-8',
+      contentType: 'application/json',
+      headers: {
+        origin: message.origin.toString(),
+        eventGroup: message.eventGroup.toString(),
+        action: message.action.toString(),
+        state: message.state.toString(),
+        ...message.context,
+        tenantId: message.context.tenantId.toString(),
       },
-    );
+    };
+
+    // Only CSMS->station commands are mandatory: responses and station-originated messages keep
+    // their fire-and-forget behaviour, as the station would otherwise see a different outcome.
+    if (
+      message.state === MessageState.Request &&
+      message.origin === MessageOrigin.ChargingStationManagementSystem
+    ) {
+      return this._publishMandatory(channel, exchange || '', content, options, message);
+    }
+
+    const success = channel.publish(exchange || '', '', content, options);
     return { success };
+  }
+
+  /**
+   * Publishes a mandatory message and waits for the broker confirm, never rejecting.
+   */
+  private _publishMandatory(
+    channel: amqplib.ConfirmChannel,
+    exchange: string,
+    content: Buffer,
+    options: amqplib.Options.Publish,
+    message: IMessage<OcppRequest | OcppResponse | OcppError>,
+  ): Promise<IMessageConfirmation> {
+    const messageId = randomUUID();
+    const { stationId, tenantId, correlationId } = message.context;
+    const describe = `stationId=${stationId} tenantId=${tenantId} action=${message.action} correlationId=${correlationId}`;
+
+    return new Promise<IMessageConfirmation>((resolve) => {
+      let settled = false;
+      const settle = (confirmation: IMessageConfirmation) => {
+        if (settled) {
+          return;
+        }
+        settled = true;
+        clearTimeout(timer);
+        this._pendingMandatory.delete(messageId);
+        resolve(confirmation);
+      };
+      const fail = (reason: string) => {
+        if (settled) {
+          return;
+        }
+        this._logger.warn(`RabbitMQ publish not confirmed (${reason}): ${describe}`);
+        settle({
+          success: false,
+          payload: `Message not confirmed by broker (${reason}) for identifier ${tenantId}:${stationId}, action ${message.action}`,
+        });
+      };
+
+      this._pendingMandatory.set(messageId, null);
+      const timer = setTimeout(
+        () => fail(`no ack within ${RabbitMqSender.CONFIRM_TIMEOUT_MS} ms`),
+        RabbitMqSender.CONFIRM_TIMEOUT_MS,
+      );
+
+      try {
+        channel.publish(
+          exchange,
+          '',
+          content,
+          { ...options, mandatory: true, messageId },
+          (err) => {
+            if (err) {
+              fail(`nack or channel error: ${err instanceof Error ? err.message : String(err)}`);
+              return;
+            }
+            // basic.return is delivered before basic.ack for an unroutable mandatory message.
+            const returned = this._pendingMandatory.get(messageId);
+            if (returned) {
+              this._logger.warn(
+                `RabbitMQ returned unroutable message (${returned.replyCode} ${returned.replyText}): ${describe}`,
+              );
+              settle({
+                success: false,
+                payload: `Message unroutable: no queue bound for identifier ${tenantId}:${stationId}, action ${message.action}`,
+              });
+              return;
+            }
+            settle({ success: true });
+          },
+        );
+      } catch (err) {
+        fail(`publish failed: ${err instanceof Error ? err.message : String(err)}`);
+      }
+    });
   }
 
   /**
@@ -173,9 +274,9 @@ export class RabbitMqSender extends AbstractMessageSender implements IMessageSen
    * Callers must go through this method instead of calling `_connectWithRetry()` directly.
    *
    * @param {AbortSignal} [abortSignal] - Optional abort signal to stop retrying.
-   * @return {Promise<amqplib.Channel>} A promise that resolves to the AMQP channel.
+   * @return {Promise<amqplib.ConfirmChannel>} A promise that resolves to the AMQP channel.
    */
-  private _connectOnce(abortSignal?: AbortSignal): Promise<amqplib.Channel> {
+  private _connectOnce(abortSignal?: AbortSignal): Promise<amqplib.ConfirmChannel> {
     if (!this._connectPromise) {
       this._connectPromise = this._connectWithRetry(abortSignal).finally(() => {
         this._connectPromise = undefined;
@@ -189,9 +290,9 @@ export class RabbitMqSender extends AbstractMessageSender implements IMessageSen
    * This method will keep trying to connect until successful, unless aborted.
    *
    * @param {AbortSignal} [abortSignal] - Optional abort signal to stop retrying.
-   * @return {Promise<amqplib.Channel>} A promise that resolves to the AMQP channel.
+   * @return {Promise<amqplib.ConfirmChannel>} A promise that resolves to the AMQP channel.
    */
-  protected async _connectWithRetry(abortSignal?: AbortSignal): Promise<amqplib.Channel> {
+  protected async _connectWithRetry(abortSignal?: AbortSignal): Promise<amqplib.ConfirmChannel> {
     const url = this._config.util.messageBroker.amqp?.url;
     if (!url) {
       throw new Error('RabbitMQ URL is not configured');
@@ -213,9 +314,20 @@ export class RabbitMqSender extends AbstractMessageSender implements IMessageSen
           this._logger.warn('RabbitMQ connection error during setup', err);
         });
         this._connection = connection;
-        const channel = await connection.createChannel();
+        const channel = await connection.createConfirmChannel();
         channel.on('error', (err) => {
           this._logger.error('AMQP channel error', err);
+        });
+        // Attached per channel so it follows every reconnect.
+        // @types/amqplib omits replyCode/replyText from the basic.return fields.
+        channel.on('return', (returned: ReturnedMessage) => {
+          const messageId = returned.properties.messageId;
+          if (messageId !== undefined && this._pendingMandatory.has(messageId)) {
+            this._pendingMandatory.set(messageId, {
+              replyCode: returned.fields.replyCode,
+              replyText: returned.fields.replyText,
+            });
+          }
         });
         const exchange = this._config.util.messageBroker.amqp?.exchange as string;
         if (exchange) {
