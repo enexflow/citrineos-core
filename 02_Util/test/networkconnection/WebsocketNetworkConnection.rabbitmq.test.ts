@@ -210,6 +210,42 @@ describe('WebsocketNetworkConnection with a RabbitMQ receiver', () => {
     expect(liveConsumers(a.channel)).toBe(0);
   });
 
+  it('leaves one consumer when a websocket dies while registering and the station moves on', async () => {
+    const a = await anInstance(cache);
+    const b = await anInstance(cache);
+    const dead = new FakeWebSocket();
+    const register = a.router.registerConnection.getMockImplementation()!;
+    a.router.registerConnection.mockImplementationOnce(async (tenantId, stationId) => {
+      await register(tenantId, stationId);
+      dead.closed();
+      return true;
+    });
+    await connect(a.network, dead);
+    await connect(b.network, new FakeWebSocket());
+
+    expect(liveConsumers(a.channel)).toBe(0);
+    expect(liveConsumers(b.channel)).toBe(1);
+  });
+
+  it('only releases its consumer when the station already moved on while registering', async () => {
+    const a = await anInstance(cache);
+    const b = await anInstance(cache);
+    const dead = new FakeWebSocket();
+    const register = a.router.registerConnection.getMockImplementation()!;
+    a.router.registerConnection.mockImplementationOnce(async (tenantId, stationId) => {
+      await register(tenantId, stationId);
+      dead.closed();
+      await connect(b.network, new FakeWebSocket());
+      return true;
+    });
+    await connect(a.network, dead);
+
+    expect(liveConsumers(a.channel)).toBe(0);
+    expect(liveConsumers(b.channel)).toBe(1);
+    expect(a.channel.deleteQueue).not.toHaveBeenCalled();
+    expect(await cache.get<string>(IDENTIFIER, CacheNamespace.Connections)).not.toBeNull();
+  });
+
   it('deletes the queue when the last websocket closes for good', async () => {
     const a = await anInstance(cache);
     await connect(a.network, new FakeWebSocket());
