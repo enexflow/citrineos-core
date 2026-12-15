@@ -279,6 +279,18 @@ export function createDockerConfig() {
             dynamicTenantResolution: true,
             maxConnectionsPerTenant: 1,
           },
+          {
+            id: '5',
+            securityProfile: 1,
+            allowUnknownChargingStations: false,
+            pingInterval: 60,
+            host: '0.0.0.0',
+            port: 8093,
+            protocol: 'ocpp1.6',
+            tenantId: DEFAULT_TENANT_ID,
+            dynamicTenantResolution: true,
+            maxConnectionsPerTenant: 1,
+          },
         ],
       },
       certificateAuthority: {

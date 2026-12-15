@@ -1,11 +1,11 @@
 // SPDX-FileCopyrightText: 2025 Contributors to the CitrineOS Project
 //
 // SPDX-License-Identifier: Apache-2.0
-import { IDeviceModelRepository, VariableAttribute } from '@citrineos/data';
+import { CryptoUtils, IDeviceModelRepository, VariableAttribute } from '@citrineos/data';
 import { DEFAULT_TENANT_ID, OCPP2_0_1 } from '@citrineos/base';
 import { faker } from '@faker-js/faker';
 import { aBasicAuthPasswordVariable } from '../../providers/VariableAttributeProvider.js';
-import { BasicAuthenticationFilter } from '../../../src';
+import { BasicAuthenticationFilter, generateOcpp16AuthorizationKey } from '../../../src';
 import { aRequestWithAuthorization, basicAuth } from '../../providers/IncomingMessageProvider.js';
 import { anAuthenticationOptions } from '../../providers/AuthenticationOptionsProvider.js';
 import { afterEach, beforeEach, describe, expect, it, Mocked, vi } from 'vitest';
@@ -244,6 +244,21 @@ describe('BasicAuthenticationFilter', () => {
         }).not.toThrow();
       },
     );
+
+    it('should accept a generated OCPP 1.6 AuthorizationKey', async () => {
+      const stationId = faker.string.uuid().toString();
+      const authorizationKey = generateOcpp16AuthorizationKey();
+      givenPassword(stationId, CryptoUtils.getPasswordHash(authorizationKey));
+
+      await expect(
+        filter.authenticate(
+          DEFAULT_TENANT_ID,
+          stationId,
+          aRequestWithAuthorization(basicAuth(stationId, authorizationKey)),
+          authenticationOptions,
+        ),
+      ).resolves.toBeUndefined();
+    });
   });
 
   describe.each([0, 3])(`given %i security profile`, (securityProfile) => {

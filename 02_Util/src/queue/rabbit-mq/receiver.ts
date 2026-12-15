@@ -65,6 +65,14 @@ export class RabbitMqReceiver extends AbstractMessageHandler {
   private _connectPromise?: Promise<amqplib.Channel>;
   /** Identifiers whose queues we are deleting ourselves; their consumer cancels are expected. */
   private _unsubscribing = new Set<string>();
+  /**
+   * One consumer per identifier and channel: a repeated subscribe (same-instance reconnection,
+   * request + response bindings) only adds bindings to the queue, never a second consumer.
+   */
+  private _consumers = new WeakMap<
+    amqplib.Channel,
+    Map<string, Promise<amqplib.Replies.Consume>>
+  >();
 
   constructor(
     config: SystemConfig,
@@ -235,7 +243,6 @@ export class RabbitMqReceiver extends AbstractMessageHandler {
 
   unsubscribe(identifier: string): Promise<boolean> {
     const cacheKey = `${RabbitMqReceiver.CACHE_PREFIX}${identifier}`;
-    const metadataKey = `${RabbitMqReceiver.METADATA_PREFIX}${identifier}`;
     this._unsubscribing.add(identifier);
     return this._cache
       .get<Array<string>>(cacheKey, CacheNamespace.Other, () => Array<string>)
@@ -257,29 +264,8 @@ export class RabbitMqReceiver extends AbstractMessageHandler {
               `Queue ${identifier} deleted with ${messageCount?.messageCount} messages remaining.`,
             );
           }
-          // Remove the cache entries after successfully deleting all queues
-          await this._cache.remove(cacheKey, CacheNamespace.Other);
-          await this._cache.remove(metadataKey, CacheNamespace.Other);
-
-          // Remove identifier from registry
-          const registry = await this._cache.get<Array<string>>(
-            RabbitMqReceiver.REGISTRY_KEY,
-            CacheNamespace.Other,
-            () => Array<string>,
-          );
-          if (registry) {
-            const updatedRegistry = registry.filter((id) => id !== identifier);
-            if (updatedRegistry.length === 0) {
-              await this._cache.remove(RabbitMqReceiver.REGISTRY_KEY, CacheNamespace.Other);
-            } else {
-              await this._cache.set(
-                RabbitMqReceiver.REGISTRY_KEY,
-                JSON.stringify(updatedRegistry),
-                CacheNamespace.Other,
-              );
-            }
-          }
-
+          this._consumers.get(channel)?.delete(identifier);
+          await this._forgetSubscription(identifier);
           return true;
         } else {
           this._logger.warn(
@@ -289,6 +275,28 @@ export class RabbitMqReceiver extends AbstractMessageHandler {
         }
       })
       .finally(() => this._unsubscribing.delete(identifier));
+  }
+
+  async release(identifier: string): Promise<boolean> {
+    // Consumers of a replaced channel died with it: only the current channel's one is live.
+    const channel = this._channel;
+    const consumer = channel ? this._consumers.get(channel)?.get(identifier) : undefined;
+    if (channel) {
+      this._consumers.get(channel)?.delete(identifier);
+    }
+    this._unsubscribing.add(identifier);
+    try {
+      const reply = await consumer?.catch(() => undefined);
+      if (channel && reply) {
+        await channel.cancel(reply.consumerTag);
+      }
+      // Without its metadata, a reconnect will not re-subscribe this instance to the queue.
+      await this._forgetSubscription(identifier);
+      this._logger.info(`Released ${reply ? 1 : 0} consumer(s) for ${identifier}.`);
+      return reply !== undefined;
+    } finally {
+      this._unsubscribing.delete(identifier);
+    }
   }
 
   shutdown(): Promise<void> {
@@ -742,13 +750,53 @@ export class RabbitMqReceiver extends AbstractMessageHandler {
     queueName: string,
     identifier: string,
   ): Promise<amqplib.Replies.Consume> {
-    return channel.consume(queueName, (msg) => {
+    const consumers = this._consumers.get(channel) ?? new Map();
+    this._consumers.set(channel, consumers);
+    const existing = consumers.get(identifier);
+    if (existing) {
+      return existing;
+    }
+    // Registered before the await, so concurrent subscribes of the same identifier share it.
+    const reply = channel.consume(queueName, (msg) => {
       if (msg === null) {
         this._onConsumerCancelled(identifier, channel);
         return;
       }
       void this._onMessage(msg, channel);
     });
+    consumers.set(identifier, reply);
+    reply.catch(() => {
+      if (consumers.get(identifier) === reply) {
+        consumers.delete(identifier);
+      }
+    });
+    return reply;
+  }
+
+  /** Drops the cached queue names, metadata and registry entry of an identifier. */
+  private async _forgetSubscription(identifier: string): Promise<void> {
+    await this._cache.remove(`${RabbitMqReceiver.CACHE_PREFIX}${identifier}`, CacheNamespace.Other);
+    await this._cache.remove(
+      `${RabbitMqReceiver.METADATA_PREFIX}${identifier}`,
+      CacheNamespace.Other,
+    );
+    const registry = await this._cache.get<Array<string>>(
+      RabbitMqReceiver.REGISTRY_KEY,
+      CacheNamespace.Other,
+      () => Array<string>,
+    );
+    if (registry) {
+      const updatedRegistry = registry.filter((id) => id !== identifier);
+      if (updatedRegistry.length === 0) {
+        await this._cache.remove(RabbitMqReceiver.REGISTRY_KEY, CacheNamespace.Other);
+      } else {
+        await this._cache.set(
+          RabbitMqReceiver.REGISTRY_KEY,
+          JSON.stringify(updatedRegistry),
+          CacheNamespace.Other,
+        );
+      }
+    }
   }
 
   /**
@@ -767,6 +815,8 @@ export class RabbitMqReceiver extends AbstractMessageHandler {
     if (this._unsubscribing.has(identifier)) {
       return;
     }
+    // The broker killed that consumer: forget it so the restore below starts a new one.
+    this._consumers.get(channel)?.delete(identifier);
     if (channel !== this._channel) {
       // Stale channel: the reconnect that replaced it already re-subscribed everything.
       return;

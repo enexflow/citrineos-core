@@ -144,6 +144,7 @@ services:
       - 8444:8444
       - 9229:9229
       - 8092:8092
+      - 8093:8093
       - 10000-10500:10000-10500 # for dynamic websocket servers
     healthcheck:
       test: ['CMD-SHELL', 'node -e "const net = require(\"net\"); const client = net.createConnection(8080, \"127.0.0.1\", () => { client.end(); process.exit(0); }); client.on(\"error\", () => process.exit(1)); client.setTimeout(5000, () => { client.destroy(); process.exit(1); });"']

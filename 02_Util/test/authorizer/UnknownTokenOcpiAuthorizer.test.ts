@@ -66,6 +66,40 @@ describe('UnknownTokenOcpiAuthorizer', () => {
     expect(fetchMock).not.toHaveBeenCalled();
   });
 
+  it.each([
+    ['all REMOVED', [{ ocpiStatus: 'REMOVED' }, { ocpiStatus: 'REMOVED' }]],
+    ['REMOVED and PLANNED', [{ ocpiStatus: 'REMOVED' }, { ocpiStatus: 'PLANNED' }]],
+    ['removed flag', [{ removed: true, ocpiStatus: null }]],
+  ])('skips partners when no EVSE of the station is published (%s)', async (_label, evses) => {
+    locationRepository.readChargingStationByStationId.mockResolvedValue({
+      id: 'cp001',
+      locationId: 42,
+      evses,
+    });
+
+    const status = await authorizer.authorize('TOKEN1', IdTokenEnum.ISO14443, context);
+
+    expect(status).toBe(AuthorizationStatusEnum.Unknown);
+    expect(locationRepository.readByKey).not.toHaveBeenCalled();
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ['one EVSE still published', [{ ocpiStatus: 'REMOVED' }, { ocpiStatus: null }]],
+    ['no EVSE known yet', []],
+  ])('asks partners when the station has %s', async (_label, evses) => {
+    locationRepository.readChargingStationByStationId.mockResolvedValue({
+      id: 'cp001',
+      locationId: 42,
+      evses,
+    });
+
+    const status = await authorizer.authorize('TOKEN1', IdTokenEnum.ISO14443, context);
+
+    expect(status).toBe(AuthorizationStatusEnum.Accepted);
+    expect(fetchMock).toHaveBeenCalledOnce();
+  });
+
   it('asks the OCPI module for the tenant without pinning a partner', async () => {
     const status = await authorizer.authorize('TOKEN1', IdTokenEnum.ISO14443, context);
 

@@ -230,6 +230,17 @@ export function createLocalConfig() {
             tenantId: DEFAULT_TENANT_ID,
             dynamicTenantResolution: true,
           },
+          {
+            id: '3',
+            securityProfile: 1,
+            allowUnknownChargingStations: false,
+            pingInterval: 60,
+            host: '0.0.0.0',
+            port: 8093,
+            protocol: 'ocpp1.6',
+            tenantId: DEFAULT_TENANT_ID,
+            dynamicTenantResolution: true,
+          },
         ],
       },
       certificateAuthority: {

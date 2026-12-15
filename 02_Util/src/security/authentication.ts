@@ -16,6 +16,13 @@ export function generatePassword(): string {
   return [...randomBytes(MAX_LENGTH)].map((value) => CHARSET[value % CHARSET.length]).join('');
 }
 
+// OCPP 1.6 Security Whitepaper: AuthorizationKey is commonly a 20-byte key set as 40 hex chars.
+const OCPP16_AUTHORIZATION_KEY_BYTES = 20;
+
+export function generateOcpp16AuthorizationKey(): string {
+  return randomBytes(OCPP16_AUTHORIZATION_KEY_BYTES).toString('hex');
+}
+
 export function isValidPassword(password: string): boolean {
   if (password.length < MIN_LENGTH || password.length > MAX_LENGTH) {
     return false;

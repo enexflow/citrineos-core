@@ -63,8 +63,11 @@ select_permissions:
         - directions
         - ocpiId
         - timeZone
+        - parkingType
+        - owner
+        - operator
       filter: {}
-    comment: Read-only role for the Patterm timeseries_api roaming proxy (TECH-1807); SELECT only, cross-tenant (proxy filters by partner in-query). deletedAt is exposed so the proxy can exclude soft-deleted Locations (TECH-2138). ocpiId lets the proxy name the location of a partner session. timeZone dates the tariff validity in the station's local time (TECH-2605).
+    comment: Read-only role for the Patterm timeseries_api roaming proxy (TECH-1807); SELECT only, cross-tenant (proxy filters by partner in-query). deletedAt is exposed so the proxy can exclude soft-deleted Locations (TECH-2138). ocpiId lets the proxy name the location of a partner session. timeZone dates the tariff validity in the station's local time (TECH-2605). parkingType, owner and operator feed the roaming readiness check (TECH-2837).
   - role: user
     permission:
       columns:
