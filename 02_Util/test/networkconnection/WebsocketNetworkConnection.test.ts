@@ -171,6 +171,37 @@ describe('WebsocketNetworkConnection', () => {
     });
   });
 
+  describe('websocket closed while the connection is registering', () => {
+    it('unregisters the station instead of keeping the dead websocket', async () => {
+      const ws = new FakeWebSocket();
+      router.registerConnection.mockImplementationOnce(async () => {
+        ws.closed();
+        return true;
+      });
+      await connect(network, ws);
+
+      expect(router.deregisterConnection).toHaveBeenCalledWith(DEFAULT_TENANT_ID, STATION_ID);
+      expect(await cachedConnection(cache)).toBeNull();
+      expect((network as any)._identifierConnections.has(IDENTIFIER)).toBe(false);
+    });
+
+    it('gives the station back to the previous websocket when that one is still open', async () => {
+      const previous = new FakeWebSocket();
+      await connect(network, previous);
+      const dead = new FakeWebSocket();
+      router.registerConnection.mockImplementationOnce(async () => {
+        dead.closed();
+        return true;
+      });
+      await connect(network, dead);
+
+      expect(previous.close).not.toHaveBeenCalled();
+      expect(router.deregisterConnection).not.toHaveBeenCalled();
+      await network.sendMessage(IDENTIFIER, '[2,"1","Reset",{}]');
+      expect(previous.send).toHaveBeenCalledTimes(1);
+    });
+  });
+
   describe('reconnection on another instance (shared cache)', () => {
     let otherRouter: ReturnType<typeof aRouter>;
     let otherNetwork: WebsocketNetworkConnection;
