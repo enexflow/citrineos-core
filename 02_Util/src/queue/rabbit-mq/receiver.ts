@@ -65,6 +65,8 @@ export class RabbitMqReceiver extends AbstractMessageHandler {
   private _connectPromise?: Promise<amqplib.Channel>;
   /** Identifiers whose queues we are deleting ourselves; their consumer cancels are expected. */
   private _unsubscribing = new Set<string>();
+  /** Valid only while the cache is private to this receiver; a shared ICache would need a distributed lock. */
+  private _bookkeeping: Promise<void> = Promise.resolve();
   /**
    * One consumer per identifier and channel: a repeated subscribe (same-instance reconnection,
    * request + response bindings) only adds bindings to the queue, never a second consumer.
@@ -172,71 +174,78 @@ export class RabbitMqReceiver extends AbstractMessageHandler {
     // Start consuming messages
     await this._consume(channel, queueName, identifier);
 
-    // Define cache keys
-    const cacheKey = `${RabbitMqReceiver.CACHE_PREFIX}${identifier}`;
-    const metadataKey = `${RabbitMqReceiver.METADATA_PREFIX}${identifier}`;
+    // Read-modify-write of shared cache keys: concurrent subscribes must not lose each other's entries.
+    await this._serialized(async () => {
+      // Define cache keys
+      const cacheKey = `${RabbitMqReceiver.CACHE_PREFIX}${identifier}`;
+      const metadataKey = `${RabbitMqReceiver.METADATA_PREFIX}${identifier}`;
 
-    // Retrieve cached queue names
-    const cachedQueues = await this._cache
-      .get<Array<string>>(cacheKey, CacheNamespace.Other, () => Array<string>)
-      .then((value) => {
-        if (value) {
-          if (!value.includes(queueName)) {
-            value.push(queueName);
+      // Retrieve cached queue names
+      const cachedQueues = await this._cache
+        .get<Array<string>>(cacheKey, CacheNamespace.Other, () => Array<string>)
+        .then((value) => {
+          if (value) {
+            if (!value.includes(queueName)) {
+              value.push(queueName);
+            }
+            return value;
           }
-          return value;
+          return new Array<string>(queueName);
+        });
+
+      // Add queue name to cache
+      await this._cache.set(cacheKey, JSON.stringify(cachedQueues), CacheNamespace.Other);
+
+      // Store subscription metadata for re-subscription after reconnect
+      const subscriptionMetadata: SubscriptionMetadata = {
+        identifier,
+        actions,
+        filter,
+      };
+      // Multiple subscriptions can exist for the same identifier (e.g., OcppRouter registers request + response
+      // bindings using the same connectionIdentifier). Persist them as a list so reconnect can restore all.
+      const existingMetadataJson = await this._cache.get<string>(metadataKey, CacheNamespace.Other);
+      let metadataList: SubscriptionMetadataList = [];
+      if (existingMetadataJson) {
+        try {
+          const parsed = JSON.parse(existingMetadataJson);
+          metadataList = Array.isArray(parsed) ? (parsed as SubscriptionMetadataList) : [parsed];
+        } catch {
+          // Ignore corrupt metadata and overwrite with fresh list.
+          metadataList = [];
         }
-        return new Array<string>(queueName);
-      });
-
-    // Add queue name to cache
-    await this._cache.set(cacheKey, JSON.stringify(cachedQueues), CacheNamespace.Other);
-
-    // Store subscription metadata for re-subscription after reconnect
-    const subscriptionMetadata: SubscriptionMetadata = {
-      identifier,
-      actions,
-      filter,
-    };
-    // Multiple subscriptions can exist for the same identifier (e.g., OcppRouter registers request + response
-    // bindings using the same connectionIdentifier). Persist them as a list so reconnect can restore all.
-    const existingMetadataJson = await this._cache.get<string>(metadataKey, CacheNamespace.Other);
-    let metadataList: SubscriptionMetadataList = [];
-    if (existingMetadataJson) {
-      try {
-        const parsed = JSON.parse(existingMetadataJson);
-        metadataList = Array.isArray(parsed) ? (parsed as SubscriptionMetadataList) : [parsed];
-      } catch {
-        // Ignore corrupt metadata and overwrite with fresh list.
-        metadataList = [];
       }
-    }
-    const candidateKey = JSON.stringify({ actions, filter });
-    const alreadyPresent = metadataList.some(
-      (m) => JSON.stringify({ actions: m.actions, filter: m.filter }) === candidateKey,
-    );
-    if (!alreadyPresent) {
-      metadataList.push(subscriptionMetadata);
-    }
-    await this._cache.set(metadataKey, JSON.stringify(metadataList), CacheNamespace.Other);
+      const candidateKey = JSON.stringify({ actions, filter });
+      const alreadyPresent = metadataList.some(
+        (m) => JSON.stringify({ actions: m.actions, filter: m.filter }) === candidateKey,
+      );
+      if (!alreadyPresent) {
+        metadataList.push(subscriptionMetadata);
+      }
+      await this._cache.set(metadataKey, JSON.stringify(metadataList), CacheNamespace.Other);
 
-    // Add identifier to registry (list of all active subscriptions)
-    const registry = await this._cache
-      .get<Array<string>>(RabbitMqReceiver.REGISTRY_KEY, CacheNamespace.Other, () => Array<string>)
-      .then((value) => {
-        if (value && !value.includes(identifier)) {
-          value.push(identifier);
-          return value;
-        } else if (!value) {
-          return new Array<string>(identifier);
-        }
-        return value; // Already in registry
-      });
-    await this._cache.set(
-      RabbitMqReceiver.REGISTRY_KEY,
-      JSON.stringify(registry),
-      CacheNamespace.Other,
-    );
+      // Add identifier to registry (list of all active subscriptions)
+      const registry = await this._cache
+        .get<Array<string>>(
+          RabbitMqReceiver.REGISTRY_KEY,
+          CacheNamespace.Other,
+          () => Array<string>,
+        )
+        .then((value) => {
+          if (value && !value.includes(identifier)) {
+            value.push(identifier);
+            return value;
+          } else if (!value) {
+            return new Array<string>(identifier);
+          }
+          return value; // Already in registry
+        });
+      await this._cache.set(
+        RabbitMqReceiver.REGISTRY_KEY,
+        JSON.stringify(registry),
+        CacheNamespace.Other,
+      );
+    });
 
     return true;
   }
@@ -556,6 +565,7 @@ export class RabbitMqReceiver extends AbstractMessageHandler {
 
       // Re-subscribe to all subscriptions in registry
       const resubscribePromises: Promise<boolean>[] = [];
+      const bindingCounts: number[] = [];
       for (const identifier of registry) {
         // Get subscription metadata from cache
         const metadataKey = `${RabbitMqReceiver.METADATA_PREFIX}${identifier}`;
@@ -587,6 +597,7 @@ export class RabbitMqReceiver extends AbstractMessageHandler {
           );
 
           // Recreate queue + consumer once, then apply all bindings.
+          bindingCounts.push(validMetadata.length);
           resubscribePromises.push(
             this._resubscribeBindings(identifier, validMetadata).catch((error) => {
               this._logger.error(`Failed to re-subscribe ${identifier}:`, error);
@@ -604,8 +615,12 @@ export class RabbitMqReceiver extends AbstractMessageHandler {
 
       const results = await Promise.all(resubscribePromises);
       const successCount = results.filter((r) => r === true).length;
+      const bindingCount = results.reduce(
+        (sum, ok, i) => (ok === true ? sum + bindingCounts[i] : sum),
+        0,
+      );
       this._logger.info(
-        `Re-subscription complete: ${successCount}/${registry.length} subscriptions recreated successfully.`,
+        `Re-subscription complete: ${successCount}/${registry.length} subscriptions, ${bindingCount} binding(s) recreated successfully.`,
       );
     } catch (error) {
       this._logger.error('Error during re-subscription:', error);
@@ -773,30 +788,45 @@ export class RabbitMqReceiver extends AbstractMessageHandler {
     return reply;
   }
 
+  /** Runs fn after all earlier bookkeeping; a failure rejects its caller only, never the chain. */
+  private _serialized<T>(fn: () => Promise<T>): Promise<T> {
+    const result = this._bookkeeping.then(fn);
+    this._bookkeeping = result.then(
+      () => undefined,
+      () => undefined,
+    );
+    return result;
+  }
+
   /** Drops the cached queue names, metadata and registry entry of an identifier. */
   private async _forgetSubscription(identifier: string): Promise<void> {
-    await this._cache.remove(`${RabbitMqReceiver.CACHE_PREFIX}${identifier}`, CacheNamespace.Other);
-    await this._cache.remove(
-      `${RabbitMqReceiver.METADATA_PREFIX}${identifier}`,
-      CacheNamespace.Other,
-    );
-    const registry = await this._cache.get<Array<string>>(
-      RabbitMqReceiver.REGISTRY_KEY,
-      CacheNamespace.Other,
-      () => Array<string>,
-    );
-    if (registry) {
-      const updatedRegistry = registry.filter((id) => id !== identifier);
-      if (updatedRegistry.length === 0) {
-        await this._cache.remove(RabbitMqReceiver.REGISTRY_KEY, CacheNamespace.Other);
-      } else {
-        await this._cache.set(
-          RabbitMqReceiver.REGISTRY_KEY,
-          JSON.stringify(updatedRegistry),
-          CacheNamespace.Other,
-        );
+    await this._serialized(async () => {
+      await this._cache.remove(
+        `${RabbitMqReceiver.CACHE_PREFIX}${identifier}`,
+        CacheNamespace.Other,
+      );
+      await this._cache.remove(
+        `${RabbitMqReceiver.METADATA_PREFIX}${identifier}`,
+        CacheNamespace.Other,
+      );
+      const registry = await this._cache.get<Array<string>>(
+        RabbitMqReceiver.REGISTRY_KEY,
+        CacheNamespace.Other,
+        () => Array<string>,
+      );
+      if (registry) {
+        const updatedRegistry = registry.filter((id) => id !== identifier);
+        if (updatedRegistry.length === 0) {
+          await this._cache.remove(RabbitMqReceiver.REGISTRY_KEY, CacheNamespace.Other);
+        } else {
+          await this._cache.set(
+            RabbitMqReceiver.REGISTRY_KEY,
+            JSON.stringify(updatedRegistry),
+            CacheNamespace.Other,
+          );
+        }
       }
-    }
+    });
   }
 
   /**

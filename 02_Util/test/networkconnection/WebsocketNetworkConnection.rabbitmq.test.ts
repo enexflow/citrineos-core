@@ -55,8 +55,10 @@ function aRouterOver(handler: RabbitMqReceiver) {
     registerConnection: vi.fn(async (tenantId: number, stationId: string) => {
       const id = createIdentifier(tenantId, stationId);
       const base = { tenantId: tenantId.toString(), stationId, origin: 'csms' };
-      await handler.subscribe(id, undefined, { ...base, state: '1' });
-      await handler.subscribe(id, undefined, { ...base, state: '2' });
+      await Promise.all([
+        handler.subscribe(id, undefined, { ...base, state: '1' }),
+        handler.subscribe(id, undefined, { ...base, state: '2' }),
+      ]);
       return true;
     }),
     deregisterConnection: vi.fn(async (tenantId: number, stationId: string) =>
