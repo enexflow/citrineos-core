@@ -3,24 +3,45 @@
 // SPDX-License-Identifier: Apache-2.0
 
 import * as amqplib from 'amqplib';
+import { EventEmitter } from 'events';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { EventGroup, MessageOrigin, MessageState } from '@citrineos/base';
 import { RabbitMqSender } from '../../../src/index.js';
 
 vi.mock('amqplib', () => ({
   connect: vi.fn(),
 }));
 
+type PublishCallback = (err: Error | null) => void;
+
 function aFakeChannel() {
-  return {
+  const emitter = new EventEmitter();
+  const channel = {
     assertExchange: vi.fn().mockResolvedValue(undefined),
-    publish: vi.fn().mockReturnValue(true),
-    on: vi.fn(),
+    publish: vi.fn(
+      (
+        _exchange: string,
+        _key: string,
+        _content: Buffer,
+        _options: unknown,
+        cb?: PublishCallback,
+      ) => {
+        cb?.(null);
+        return true;
+      },
+    ),
+    on: vi.fn((event: string, listener: (...args: unknown[]) => void) => {
+      emitter.on(event, listener);
+      return channel;
+    }),
+    emit: (event: string, ...args: unknown[]) => emitter.emit(event, ...args),
   };
+  return channel;
 }
 
 function aFakeConnection(channel: ReturnType<typeof aFakeChannel>) {
   return {
-    createChannel: vi.fn().mockResolvedValue(channel),
+    createConfirmChannel: vi.fn().mockResolvedValue(channel),
     on: vi.fn(),
     removeAllListeners: vi.fn(),
     close: vi.fn().mockResolvedValue(undefined),
@@ -201,7 +222,186 @@ describe('RabbitMqSender reconnection', () => {
       connection.on.mock.invocationCallOrder[onError(connection.on.mock.calls)];
     const channelErrorAt = channel.on.mock.invocationCallOrder[onError(channel.on.mock.calls)];
 
-    expect(connectionErrorAt).toBeLessThan(connection.createChannel.mock.invocationCallOrder[0]);
+    expect(connectionErrorAt).toBeLessThan(
+      connection.createConfirmChannel.mock.invocationCallOrder[0],
+    );
     expect(channelErrorAt).toBeLessThan(channel.assertExchange.mock.invocationCallOrder[0]);
+  });
+});
+
+function aMessage(overrides: Record<string, unknown> = {}) {
+  return {
+    origin: MessageOrigin.ChargingStationManagementSystem,
+    eventGroup: EventGroup.EVDriver,
+    action: 'RequestStartTransaction',
+    state: MessageState.Request,
+    context: {
+      correlationId: 'corr-1',
+      stationId: 'CS001',
+      tenantId: 1,
+      timestamp: '2026-01-01T00:00:00Z',
+    },
+    payload: { foo: 'bar' },
+    ...overrides,
+  } as never;
+}
+
+describe('RabbitMqSender mandatory publish', () => {
+  let sender: RabbitMqSender;
+  let channels: ReturnType<typeof aFakeChannel>[];
+  let warn: ReturnType<typeof vi.fn>;
+
+  beforeEach(async () => {
+    channels = [];
+    (amqplib.connect as any).mockReset();
+    (amqplib.connect as any).mockImplementation(() => {
+      const channel = aFakeChannel();
+      channels.push(channel);
+      return Promise.resolve(aFakeConnection(channel));
+    });
+    const config: any = {
+      util: { messageBroker: { amqp: { url: 'amqp://localhost', exchange: 'test-exchange' } } },
+      maxReconnectDelay: 30,
+    };
+    warn = vi.fn();
+    const logger: any = { warn, debug: vi.fn(), info: vi.fn(), error: vi.fn() };
+    logger.getSubLogger = () => logger;
+    sender = new RabbitMqSender(config, logger);
+    await (sender as any)._connectPromise;
+  });
+
+  afterEach(() => {
+    const interval = (sender as any)._reconnectInterval;
+    if (interval) clearInterval(interval);
+    vi.useRealTimers();
+  });
+
+  const publishOptions = (channel: ReturnType<typeof aFakeChannel>, call = 0) =>
+    channel.publish.mock.calls[call][3] as { mandatory?: boolean; messageId?: string };
+
+  const returnOnPublish = (channel: ReturnType<typeof aFakeChannel>) =>
+    channel.publish.mockImplementation((_e, _k, _c, options, cb) => {
+      channel.emit('return', {
+        fields: { replyCode: 312, replyText: 'NO_ROUTE' },
+        properties: { messageId: (options as { messageId: string }).messageId },
+      });
+      cb?.(null);
+      return true;
+    });
+
+  it('reports success on a confirmed CSMS request, published mandatory with a messageId', async () => {
+    await expect(sender.send(aMessage())).resolves.toEqual({ success: true });
+
+    const options = publishOptions(channels[0]);
+    expect(options.mandatory).toBe(true);
+    expect(options.messageId).toEqual(expect.any(String));
+    expect((sender as any)._pendingMandatory.size).toBe(0);
+  });
+
+  it('reports failure with one WARN when the broker returns the message as unroutable', async () => {
+    returnOnPublish(channels[0]);
+
+    const result = await sender.send(aMessage());
+
+    expect(result.success).toBe(false);
+    expect(result.payload).toContain('unroutable');
+    expect(warn).toHaveBeenCalledTimes(1);
+    expect(JSON.stringify(warn.mock.calls[0])).toContain('CS001');
+    expect(JSON.stringify(warn.mock.calls[0])).toContain('RequestStartTransaction');
+    expect((sender as any)._pendingMandatory.size).toBe(0);
+  });
+
+  it('reports failure on a nack', async () => {
+    channels[0].publish.mockImplementation((_e, _k, _c, _o, cb) => {
+      cb?.(new Error('message nacked'));
+      return true;
+    });
+
+    const result = await sender.send(aMessage());
+
+    expect(result.success).toBe(false);
+    expect(warn).toHaveBeenCalledTimes(1);
+  });
+
+  it('reports failure when the channel closes before the confirm', async () => {
+    channels[0].publish.mockImplementation((_e, _k, _c, _o, cb) => {
+      cb?.(new Error('channel closed'));
+      return true;
+    });
+
+    const result = await sender.send(aMessage());
+
+    expect(result.success).toBe(false);
+    expect(result.payload).toContain('channel closed');
+  });
+
+  it('reports failure when no ack arrives before the timeout', async () => {
+    vi.useFakeTimers();
+    channels[0].publish.mockImplementation(() => true);
+
+    const pending = sender.send(aMessage());
+    await vi.advanceTimersByTimeAsync(5000);
+
+    const result = await pending;
+    expect(result.success).toBe(false);
+    expect(result.payload).toContain('no ack');
+    expect((sender as any)._pendingMandatory.size).toBe(0);
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it('keeps responses fire-and-forget: not mandatory, ack not awaited', async () => {
+    channels[0].publish.mockReturnValue(true);
+
+    const result = await sender.send(aMessage({ state: MessageState.Response }));
+
+    expect(result).toEqual({ success: true });
+    expect(publishOptions(channels[0]).mandatory).toBeUndefined();
+    expect(channels[0].publish.mock.calls[0][4]).toBeUndefined();
+  });
+
+  it('keeps station-originated messages fire-and-forget, returning the publish value', async () => {
+    channels[0].publish.mockReturnValue(false);
+
+    const result = await sender.send(aMessage({ origin: MessageOrigin.ChargingStation }));
+
+    expect(result).toEqual({ success: false });
+    expect(publishOptions(channels[0]).mandatory).toBeUndefined();
+    expect(channels[0].publish.mock.calls[0][4]).toBeUndefined();
+  });
+
+  it('gives each of two concurrent publications its own result', async () => {
+    const callbacks: { messageId: string; cb: PublishCallback }[] = [];
+    channels[0].publish.mockImplementation((_e, _k, _c, options, cb) => {
+      callbacks.push({ messageId: (options as { messageId: string }).messageId, cb: cb! });
+      return true;
+    });
+
+    const first = sender.send(aMessage());
+    const second = sender.send(aMessage());
+    expect(callbacks).toHaveLength(2);
+    expect(callbacks[0].messageId).not.toBe(callbacks[1].messageId);
+
+    channels[0].emit('return', {
+      fields: { replyCode: 312, replyText: 'NO_ROUTE' },
+      properties: { messageId: callbacks[0].messageId },
+    });
+    callbacks[0].cb(null);
+    callbacks[1].cb(null);
+
+    expect((await first).success).toBe(false);
+    expect((await second).success).toBe(true);
+  });
+
+  it('still detects a return on the channel opened by a reconnection', async () => {
+    await (sender as any)._handleDisconnect();
+    const channel = await (sender as any)._connectOnce();
+    (sender as any)._channel = channel;
+    expect(channel).toBe(channels[1]);
+    returnOnPublish(channels[1]);
+
+    const result = await sender.send(aMessage());
+
+    expect(result.success).toBe(false);
+    expect(result.payload).toContain('unroutable');
   });
 });
