@@ -74,6 +74,47 @@ describe('MeterValueUtils', () => {
       });
     });
 
+    describe('Neutral phase', () => {
+      const register = (phase: SampledValue['phase'], value: number): SampledValue => ({
+        measurand: 'Energy.Active.Import.Register',
+        context: 'Sample.Periodic',
+        unitOfMeasure: { unit: 'Wh', multiplier: 0 },
+        phase,
+        value,
+      });
+      const total = (...sampledValue: [SampledValue, ...SampledValue[]]) =>
+        MeterValueUtils.getTotalKwh([{ timestamp: '2026-12-16T16:10:46Z', sampledValue }], 0, 0);
+
+      it('uses phase N as the total when the station tags every sample with it', () => {
+        expect(
+          total(
+            {
+              measurand: 'Current.Import',
+              context: 'Sample.Periodic',
+              unitOfMeasure: { unit: 'A', multiplier: 0 },
+              phase: 'N',
+              value: 300,
+            },
+            register('N', 6200),
+          ),
+        ).toBe(6.2);
+      });
+
+      it('prefers the unphased total over phase N, in both orders', () => {
+        expect(total(register('N', 1000), register(undefined, 6200))).toBe(6.2);
+        expect(total(register(undefined, 6200), register('N', 1000))).toBe(6.2);
+      });
+
+      it.each([
+        ['L1', 'L2', 'L3'],
+        ['L1-N', 'L2-N', 'L3-N'],
+      ] as const)('does not add phase N to the %s/%s/%s sum', (a, b, c) => {
+        expect(
+          total(register('N', 9000), register(a, 1000), register(b, 2000), register(c, 3000)),
+        ).toBe(6);
+      });
+    });
+
     describe('Interval values', () => {
       it('sums interval readings starting from currentTotal', () => {
         const meterValues = [
