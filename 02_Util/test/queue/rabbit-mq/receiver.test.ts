@@ -190,6 +190,114 @@ describe('RabbitMqReceiver reconnection', () => {
     expect(channel.consume).toHaveBeenCalledTimes(2);
   });
 
+  describe('concurrent subscribes keep every binding for re-subscription', () => {
+    const consumerCallback = (channel: ReturnType<typeof aFakeChannel>, queue: string) =>
+      channel.consume.mock.calls.find(([q]) => q === queue)?.[1] as (
+        msg: amqplib.ConsumeMessage | null,
+      ) => void;
+
+    const subscribeRequestAndResponse = (identifier: string) =>
+      Promise.all([
+        receiver.subscribe(identifier, undefined, { state: '1', origin: 'csms' }),
+        receiver.subscribe(identifier, undefined, { state: '2', origin: 'csms' }),
+      ]);
+
+    const expectBothBindings = (channel: ReturnType<typeof aFakeChannel>, identifier: string) => {
+      for (const state of ['1', '2']) {
+        expect(channel.bindQueue).toHaveBeenCalledWith(
+          `rabbit_queue_${identifier}`,
+          'test-exchange',
+          '',
+          expect.objectContaining({ state }),
+        );
+      }
+    };
+
+    it('rebinds both request and response bindings after a reconnect', async () => {
+      await subscribeRequestAndResponse('cp002');
+
+      await (receiver as any)._handleDisconnect();
+      await (receiver as any)._connectOnce();
+
+      expectBothBindings(channels[1], 'cp002');
+      const consumedQueues = channels[1].consume.mock.calls.map(([q]) => q);
+      expect(consumedQueues.filter((q) => q === 'rabbit_queue_cp002')).toHaveLength(1);
+    });
+
+    it('redeclares both bindings when the broker cancels the consumer', async () => {
+      const channel = channels[0];
+      await subscribeRequestAndResponse('cp002');
+      const onCancel = consumerCallback(channel, 'rabbit_queue_cp002');
+      channel.bindQueue.mockClear();
+      channel.consume.mockClear();
+
+      onCancel(null);
+      await vi.waitFor(() => expect(channel.consume).toHaveBeenCalledTimes(1));
+
+      expectBothBindings(channel, 'cp002');
+    });
+
+    it('re-subscribes every identifier of a registration storm', async () => {
+      const identifiers = Array.from({ length: 20 }, (_, i) => `storm${i}`);
+      await Promise.all(identifiers.map((id) => receiver.subscribe(id, undefined, { state: '1' })));
+
+      await (receiver as any)._handleDisconnect();
+      await (receiver as any)._connectOnce();
+
+      const consumedQueues = channels[1].consume.mock.calls.map(([q]) => q);
+      for (const id of identifiers) {
+        expect(consumedQueues).toContain(`rabbit_queue_${id}`);
+      }
+    });
+
+    it('keeps a subscribe that runs concurrently with the release of another identifier', async () => {
+      // Registry reads return a stale snapshot, so both sections read it before either writes.
+      const cache = (receiver as any)._cache as MemoryCache;
+      const originalGet = cache.get.bind(cache) as (...args: unknown[]) => Promise<unknown>;
+      (cache as any).get = async (key: string, ...args: unknown[]) => {
+        const value = await originalGet(key, ...args);
+        if (key !== 'rabbit_subscription_registry') return value;
+        // Snapshot copy: a live in-place mutation would mask the lost update.
+        const snapshot = structuredClone(value);
+        await new Promise((res) => setTimeout(res, 5));
+        return snapshot;
+      };
+      // The release writes its registry last, as a slow write can.
+      const originalRemove = cache.remove.bind(cache) as (...args: unknown[]) => Promise<unknown>;
+      (cache as any).remove = async (key: string, ...args: unknown[]) => {
+        if (key === 'rabbit_subscription_registry') await new Promise((res) => setTimeout(res, 15));
+        return originalRemove(key, ...args);
+      };
+
+      await Promise.all([
+        receiver.subscribe('cpX', undefined, { state: '1' }),
+        receiver.release('cp001'),
+      ]);
+
+      await (receiver as any)._handleDisconnect();
+      await (receiver as any)._connectOnce();
+
+      const consumedQueues = channels[1].consume.mock.calls.map(([q]) => q);
+      expect(consumedQueues).toContain('rabbit_queue_cpX');
+      expect(consumedQueues).not.toContain('rabbit_queue_cp001');
+    });
+
+    it('does not block later subscribes after a cache failure inside the serialized section', async () => {
+      const cache = (receiver as any)._cache as MemoryCache;
+      vi.spyOn(cache, 'get').mockRejectedValueOnce(new Error('cache down'));
+
+      await expect(receiver.subscribe('cpFail', undefined, { state: '1' })).rejects.toThrow(
+        'cache down',
+      );
+      await expect(receiver.subscribe('cpOk', undefined, { state: '1' })).resolves.toBe(true);
+
+      await (receiver as any)._handleDisconnect();
+      await (receiver as any)._connectOnce();
+      const consumedQueues = channels[1].consume.mock.calls.map(([q]) => q);
+      expect(consumedQueues).toContain('rabbit_queue_cpOk');
+    });
+  });
+
   describe('release (station now held by another instance)', () => {
     it('cancels this instance consumer without unbinding or deleting the shared queue', async () => {
       const channel = channels[0];

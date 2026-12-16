@@ -450,6 +450,13 @@ export class WebsocketNetworkConnection implements INetworkConnection {
           throw new Error('Failed to register websocket client');
         }
 
+        // A close emitted before the listeners below exist is lost, and nothing else would clean up.
+        if (ws.readyState !== WebSocket.OPEN) {
+          connLogger.warn('Websocket closed while registering, rolling back', identifier);
+          await this._rollbackFailedConnection(identifier, ws, previousWs, pingInterval);
+          return;
+        }
+
         connLogger.info('Successfully connected new charging station.', identifier);
 
         // Register all websocket events
