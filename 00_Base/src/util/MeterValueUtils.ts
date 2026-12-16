@@ -209,7 +209,11 @@ export class MeterValueUtils {
       );
 
       if (phaseNeutralValues.length === 0) {
-        return null;
+        // Some DC stations tag every sample, totals included, with phase N
+        const neutralValue = sampledValues.find(
+          (sv) => sv.measurand === measurand && sv.phase === PhaseEnum.N,
+        );
+        return neutralValue ? this.normalizeToKwh(neutralValue) : null;
       }
 
       let sum = 0;
